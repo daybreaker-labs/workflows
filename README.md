@@ -7,6 +7,21 @@ Daybreaker product repositories. Call it from `daybreaker-labs/workflows/.github
 defines the shared pipeline; [FOUND-257](https://linear.app/daybreaker-labs/issue/FOUND-257)
 introduces the first caller, `explicavet-api`.
 
+`.github/workflows/renovate-dispatch.yml` starts a Renovate run when someone
+ticks a checkbox on a Renovate PR or Dependency Dashboard, or comments
+`/renovate`. Every `daybreaker-labs` repository with a `renovate.json` calls it
+from its `renovate-events.yml`, rendered from daybreaker-stack's
+`renovate-events.template.yml` by `scripts/setup-renovate.py` and pinned by full
+commit SHA. It checks the event against the trigger table and the sender's
+current repository permission, then mints a dispatch-only token from the
+explicitly passed `RENOVATE_DISPATCH_APP_*` secrets and dispatches
+daybreaker-stack's `renovate.yml` for the calling repository. It refuses any
+other owner and fork pull requests before minting. daybreaker-stack's
+[Renovate operations](https://github.com/daybreaker-labs/daybreaker-stack/blob/main/docs/RENOVATE.md)
+owns the event table, access model and rollout
+([FOUND-454](https://linear.app/daybreaker-labs/issue/FOUND-454)).
+`scripts/tests/test_renovate_dispatch.py` runs its scripts against a stubbed API.
+
 ## Caller contract
 
 - `image-name` equals the caller's repository name under `daybreaker-labs`.

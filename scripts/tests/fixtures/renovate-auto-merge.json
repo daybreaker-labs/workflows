@@ -1,0 +1,12 @@
+{
+  "recorded": "2026-11-06, GET /repos/daybreaker-labs/daybreaker-stack/pulls/575 .auto_merge, set by platform auto-merge",
+  "auto_merge": {
+    "merge_method": "squash",
+    "enabled_by": {
+      "login": "daybreaker-renovate[bot]",
+      "type": "Bot"
+    },
+    "commit_title": "chore(deps): update dependency node to v24.22.2 (#575)",
+    "commit_message": null
+  }
+}
