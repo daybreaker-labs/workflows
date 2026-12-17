@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "${1:-}" in
+  setup)
+    root=$(pwd -P)
+    top=$(git rev-parse --show-toplevel)
+    gitdir=$(git rev-parse --absolute-git-dir)
+    common=$(cd "$(git rev-parse --git-common-dir)" && pwd -P)
+    branch=$(git symbolic-ref --quiet --short HEAD) || { echo 'Setup requires a task branch.' >&2; exit 1; }
+    if [[ "$root" != "$top" || "$gitdir" == "$common" || "$branch" == main || "$branch" == master || "$branch" == develop ]]; then
+      echo 'Setup requires a linked worktree on a task branch.' >&2; exit 1
+    fi
+    hooks=$(git config --path --get core.hooksPath || true)
+    if [[ -n "$hooks" ]]; then
+      resolved=$(cd "$root" && cd "$hooks" 2>/dev/null && pwd -P || true)
+      if [[ "$resolved" != "$root/.githooks" ]]; then
+        echo "Custom hooks path is already configured: $hooks" >&2; exit 1
+      fi
+      exit 0
+    fi
+    git config --local extensions.worktreeConfig true
+    git config --worktree core.hooksPath .githooks
+    ;;
+  test) exec python3 -m unittest discover -s scripts/tests ;;
+  *) echo 'Usage: scripts/t3 {setup|test}' >&2; exit 2 ;;
+esac

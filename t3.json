@@ -1,0 +1,10 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "defaultThreadEnvMode": "worktree",
+  "scripts": [
+    {"name": "Setup", "command": "scripts/t3 setup", "icon": "configure", "runOnWorktreeCreate": true, "async": false},
+    {"name": "Check", "command": "scripts/check", "icon": "lint"},
+    {"name": "Test", "command": "scripts/t3 test", "icon": "test"},
+    {"name": "Actionlint", "command": "actionlint", "icon": "lint"}
+  ]
+}
