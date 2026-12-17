@@ -19,7 +19,14 @@ case "${1:-}" in
       fi
       exit 0
     fi
-    git config --local extensions.worktreeConfig true
+    if [[ "$(git config --local --bool --get extensions.worktreeConfig || true)" != true ]]; then
+      # These options must be migrated by the clone owner before enabling the extension.
+      if git config --local --get core.worktree >/dev/null || git config --local --bool --get core.bare | grep -qx true; then
+        echo 'Cannot safely enable per-worktree configuration in this clone.' >&2
+        exit 1
+      fi
+      git config --local extensions.worktreeConfig true
+    fi
     git config --worktree core.hooksPath .githooks
     ;;
   test) exec python3 -m unittest discover -s scripts/tests ;;
