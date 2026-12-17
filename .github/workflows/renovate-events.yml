@@ -1,0 +1,36 @@
+# Render with scripts/setup-renovate.py after the reusable workflow is published.
+name: Renovate events
+
+on:
+  push:
+    branches: ["main"]
+    # Other pushes wait for the nightly sweep; only a config change starts a run.
+    paths: [renovate.json]
+  issues:
+    types: [edited]
+  issue_comment:
+    types: [created]
+  pull_request_target: # zizmor: ignore[dangerous-triggers] Only trusted reusable metadata authorization; no checkout or PR code execution.
+    types: [edited]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  actions: read
+
+jobs:
+  renovate:
+    # Prefilter so Renovate's own edits of its PRs and dashboard start no runner; the reusable re-checks everything.
+    if: >-
+      github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_run' ||
+      (github.event.sender.type == 'User' && (
+      (github.event_name == 'issues' && github.event.issue.title == 'Dependency Dashboard') ||
+      (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'renovate/')) ||
+      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '/renovate'))))
+    uses: daybreaker-labs/workflows/.github/workflows/renovate-dispatch.yml@1dbe2bbed9e5bbec3bee62fefc5f2ff2e2d008b9
+    secrets:
+      RENOVATE_DISPATCH_APP_ID: ${{ secrets.RENOVATE_DISPATCH_APP_ID }}
+      RENOVATE_DISPATCH_APP_PRIVATE_KEY: ${{ secrets.RENOVATE_DISPATCH_APP_PRIVATE_KEY }}
