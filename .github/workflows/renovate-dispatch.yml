@@ -1,0 +1,160 @@
+# Called by each daybreaker-labs repository's renovate-events.yml caller, pinned by full SHA.
+# It authorizes the event and asks daybreaker-stack's renovate.yml to run for that repository.
+# The App key stays in organization secrets; this file holds only the authorization logic.
+name: Renovate event dispatch
+
+on:
+  workflow_call:
+    secrets:
+      RENOVATE_DISPATCH_APP_ID:
+        required: true
+      RENOVATE_DISPATCH_APP_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  actions: read
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Authorize event before privileged token
+        id: authorize
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          RENOVATE_EVENTS_ENABLED: ${{ vars.RENOVATE_EVENTS_ENABLED }}
+        with:
+          script: |
+            const p = context.payload;
+            const owner = 'daybreaker-labs';
+            const repository = context.repo.repo;
+            const fullName = `${owner}/${repository}`;
+            if (context.repo.owner !== owner || p.repository?.full_name !== fullName) throw new Error('Repository owner must be daybreaker-labs');
+            const skip = async reason => {
+              core.setOutput('allowed', 'false');
+              await core.summary.addHeading('Renovate event skipped').addRaw(reason).write();
+            };
+            if (process.env.RENOVATE_EVENTS_ENABLED !== 'true') {
+              await skip('RENOVATE_EVENTS_ENABLED is absent or not explicitly true. Cron/manual runner remain available.');
+              return;
+            }
+            const bots = new Set(['renovate[bot]', 'daybreaker-renovate[bot]']);
+            const base = p.repository.default_branch;
+            const dashboard = issue => issue?.state === 'open' && issue.title === 'Dependency Dashboard' && bots.has(issue.user?.login) && !issue.pull_request;
+            const pull = pr => pr?.state === 'open' && bots.has(pr.user?.login) &&
+              pr.head?.repo?.full_name === fullName && pr.base?.repo?.full_name === fullName &&
+              pr.head.repo.fork === false && pr.head.ref.startsWith('renovate/') && pr.base.ref === base;
+            const checked = (before, after) => {
+              if (typeof before !== 'string' || typeof after !== 'string') return false;
+              const taskLines = body => {
+                let fence = null;
+                let comment = false;
+                return body.replace(/\r\n/g, '\n').split('\n').map(line => {
+                  const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+                  const closing = marker && fence && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim();
+                  const opening = marker && !fence && (marker[1][0] !== '`' || !marker[2].includes('`'));
+                  if (opening || closing) { fence = closing ? null : marker[1]; return null; }
+                  const hidden = comment;
+                  const visible = line.replace(/<!--.*?-->/g, '');
+                  if (visible.includes('<!--')) comment = true;
+                  if (visible.includes('-->')) comment = false;
+                  return fence || hidden || comment || !/^ {0,3}- \[[ xX]\] .+/.test(visible) ? null : line;
+                });
+              };
+              const oldLines = taskLines(before);
+              return taskLines(after).some((line, index) => {
+                const match = line && /^( *- )\[[xX]\]( .+)$/.exec(line);
+                return match && oldLines[index] === `${match[1]}[ ]${match[2]}`;
+              });
+            };
+            let allowed = false;
+            let human = false;
+            switch (context.eventName) {
+              case 'push':
+                allowed = p.ref === `refs/heads/${base}` && p.deleted === false;
+                // A push-run is useful only to chain a waiting auto-merge PR or to apply a Renovate
+                // config change. Every other push waits for the nightly sweep instead of paying a
+                // full hosted Renovate run, in every repository.
+                if (allowed) {
+                  const config = /^renovate(-default)?\.json$/;
+                  const touched = (p.commits || []).flatMap(c => [...(c.added || []), ...(c.modified || []), ...(c.removed || [])]);
+                  if (!touched.some(f => config.test(f))) {
+                    const open = await github.paginate('GET /repos/{owner}/{repo}/pulls', {owner, repo: repository, state: 'open', base, per_page: 100});
+                    if (!open.some(pr => pull(pr) && pr.auto_merge)) {
+                      await skip('No open Renovate pull request has auto-merge enabled and Renovate config is unchanged; the nightly sweep covers this push.');
+                      return;
+                    }
+                  }
+                }
+                break;
+              case 'issues':
+                allowed = p.action === 'edited' && dashboard(p.issue) && checked(p.changes?.body?.from, p.issue.body);
+                human = true;
+                break;
+              case 'pull_request_target':
+                allowed = p.action === 'edited' && pull(p.pull_request) && checked(p.changes?.body?.from, p.pull_request.body);
+                human = true;
+                break;
+              case 'issue_comment':
+                if (p.action === 'created' && p.comment?.body?.trim() === '/renovate' && p.issue?.state === 'open') {
+                  if (p.issue.pull_request) {
+                    const {data} = await github.rest.pulls.get({owner, repo: repository, pull_number: p.issue.number});
+                    allowed = pull(data);
+                  } else allowed = dashboard(p.issue);
+                }
+                human = true;
+                break;
+              case 'workflow_dispatch':
+                allowed = true;
+                human = true;
+                break;
+              case 'workflow_run': {
+                const run = p.workflow_run;
+                allowed = repository === 'agents' && p.action === 'completed' && run?.name === 'renovate-pin-fix' &&
+                  run.event === 'push' && run.head_branch === 'main' && run.conclusion === 'success' &&
+                  run.head_repository?.full_name === fullName;
+                break;
+              }
+            }
+            if (allowed && human) {
+              if (p.sender?.type !== 'User' || !p.sender.login) allowed = false;
+              else {
+                const {data} = await github.rest.repos.getCollaboratorPermissionLevel({owner, repo: repository, username: p.sender.login});
+                allowed = ['write', 'maintain', 'admin'].includes(data.permission);
+              }
+            }
+            if (!allowed) { await skip('Event is outside the authorized trigger table.'); return; }
+            core.setOutput('allowed', 'true');
+            // Every event updates the repository it came from; a sweep of every repository is a manual renovate.yml run.
+            core.setOutput('repository', fullName);
+      - name: Mint dispatch-only App token
+        if: steps.authorize.outputs.allowed == 'true'
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.RENOVATE_DISPATCH_APP_ID }}
+          private-key: ${{ secrets.RENOVATE_DISPATCH_APP_PRIVATE_KEY }}
+          owner: daybreaker-labs
+          repositories: daybreaker-stack
+          permission-actions: write
+          permission-metadata: read
+      - name: Request central runner
+        if: steps.authorize.outputs.allowed == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TARGET_REPOSITORY: ${{ steps.authorize.outputs.repository }}
+        with:
+          github-token: ${{ steps.token.outputs.token }}
+          script: |
+            const repository = process.env.TARGET_REPOSITORY;
+            await github.rest.actions.createWorkflowDispatch({
+              owner: 'daybreaker-labs', repo: 'daybreaker-stack', workflow_id: 'renovate.yml', ref: 'main',
+              inputs: {repository, logLevel: 'info', dryRun: 'false'}
+            });
+            await core.summary.addHeading('Renovate requested')
+              .addRaw(`Target: ${repository}. `)
+              .addLink('Central workflow', 'https://github.com/daybreaker-labs/daybreaker-stack/actions/workflows/renovate.yml')
+              .addRaw(' Dispatch accepted; GitHub does not return a run ID.').write();

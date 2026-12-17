@@ -1,0 +1,27 @@
+{
+  "recorded": "2026-11-06, GET /repos/daybreaker-labs/daybreaker-stack/pulls?state=open&base=main, fields the push gate reads",
+  "pulls": [
+    {
+      "number": 618,
+      "state": "open",
+      "user": {
+        "login": "daybreaker-renovate[bot]",
+        "type": "Bot"
+      },
+      "head": {
+        "ref": "renovate/go-github.com-klauspost-compress-vulnerability",
+        "repo": {
+          "full_name": "daybreaker-labs/daybreaker-stack",
+          "fork": false
+        }
+      },
+      "base": {
+        "ref": "main",
+        "repo": {
+          "full_name": "daybreaker-labs/daybreaker-stack"
+        }
+      },
+      "auto_merge": null
+    }
+  ]
+}
