@@ -1,3 +1,6 @@
 self-hosted-runner:
   labels:
     - blacksmith-4vcpu-ubuntu-2404-arm
+    # GitHub-hosted, but actionlint 1.7.12 does not know it
+    # (rhysd/actionlint#682). Remove once the pinned release lists it.
+    - ubuntu-26.04-arm
