@@ -27,7 +27,7 @@ def request(url, headers, body=None, method=None, timeout=20):
         with urllib.request.build_opener(NoRedirect).open(req, timeout=timeout) as response:
             return response.status, response.read()
     except urllib.error.HTTPError as error:
-        return error.code, b""
+        return error.code, error.read(8192) if error.code == 401 else b""
 
 
 def api(path, token, body=None, method=None):
@@ -79,8 +79,22 @@ def revision(sha):
 
 def mode():
     value = variable("DELIVERY_MODE")
-    require(value in ("auto", "hold", "stage"), "Delivery disabled")
+    require(value in ("auto", "hold"), "Delivery disabled")
     return value
+
+
+def review(target):
+    """Match the protected squash to its reviewed tree, even on dispatch."""
+    repo = env["GITHUB_REPOSITORY"]
+    token = env["GH_TOKEN"]
+    pulls = api(repo + "/commits/" + target + "/pulls", token)
+    matching = [p for p in pulls if p["merge_commit_sha"] == target and p["merged_at"]
+                and p["base"]["ref"] == "main" and p["base"]["repo"]["full_name"] == repo]
+    require(len(matching) == 1, "Expected one reviewed squash into main")
+    pull = matching[0]
+    head = api(repo + "/git/commits/" + pull["head"]["sha"], token)
+    require(git("rev-parse", target + "^{tree}") == head["tree"]["sha"], "Squash tree differs from reviewed source")
+    note(pull["html_url"])
 
 
 def select(commits):
@@ -103,6 +117,14 @@ def scope(files):
     }
 
 
+def authorize(action):
+    if action != "deliver":
+        require(action in ("release", "resume", "restore") and
+                env["GITHUB_EVENT_NAME"] == "workflow_dispatch" and
+                env["GITHUB_ACTOR"] == env["OWNER"] == env["GITHUB_TRIGGERING_ACTOR"],
+                "Only the owner can release, resume or restore")
+
+
 def plan():
     require(env["GITHUB_REF"] == "refs/heads/main", "Run on main only")
     mode()
@@ -111,16 +133,13 @@ def plan():
     base = revision(data["current"]["sha"])
     pending = data.get("pending", {})
     require(not data.get("switching"), "Interrupted activation. Reconcile live versions first")
-    if action != "deliver":
-        require(env["GITHUB_EVENT_NAME"] == "workflow_dispatch" and
-                env["GITHUB_ACTOR"] == env["OWNER"] == env["GITHUB_TRIGGERING_ACTOR"],
-                "Only the owner can release, resume or restore")
+    authorize(action)
     if action == "restore":
         require(env["EXPECTED"] == base and data.get("previous") and data["safe"],
                 "Stale or incompatible recovery")
         output(target=base, phase="restore")
         return
-    if data.get("held"):
+    if data.get("held") and action != "resume":
         if action != "release":
             note("Staging is reserved for " + pending["sha"])
             return
@@ -140,20 +159,39 @@ def plan():
         return
     log = git("log", "--reverse", "--first-parent", "--format=%H %s", base + ".." + head)
     commits = [line.split(" ", 1) for line in log.splitlines()]
-    target = select(commits)
+    # Ignore empty groups before a boundary without consuming a later change.
+    rest = commits
+    while rest:
+        target = select(rest)
+        files = git("diff", "--no-renames", "--name-only", "-z", base, target).split("\0")
+        if scope([p for p in files if p])["ship"]:
+            break
+        rest = rest[1 + next(i for i, pair in enumerate(rest) if pair[0] == target):]
     if action == "resume":
-        require(data.get("paused") and env["EXPECTED"] == head and head != data.get("failed"),
-                "Resume requires the exact corrected revision")
+        failed = data.get("failed") or pending.get("sha")
+        require((data.get("paused") or (pending and (data.get("held") or not data.get("qualified")))) and
+                env["EXPECTED"] == head and head != failed, "Resume requires the exact corrected revision")
+        require(scope(git("diff", "--name-only", revision(failed), head).splitlines())["ship"],
+                "No correction since failure")
         target = head
+    for sha, _ in commits:
+        review(sha)
+        if sha == target:
+            break
     files = git("diff", "--no-renames", "--name-only", "-z", base, target).split("\0")
     checks = scope([p for p in files if p])
     if not checks["ship"]:
+        if action == "resume":
+            save({"current": data["current"]})
         note("No runtime changes")
         return
     candidate = {"sha": target, **checks,
-                 "hold": "[hold]" in git("log", "-1", "--format=%s", target) or mode() != "auto"}
+                 "incompatible": "[no-rollback]" in git("log", "--format=%s", base + ".." + target),
+                 "hold": "[hold]" in git("log", "--format=%s", base + ".." + target) or mode() != "auto"}
     if pending.get("sha") == target and pending.get("digest"):
         candidate["digest"] = pending["digest"]
+    data.pop("qualified", None)
+    data.pop("held", None)
     data.update(pending=candidate, run=env["GITHUB_RUN_ID"])
     save(data)
     note(f"Candidate [{target}](https://github.com/{env['GITHUB_REPOSITORY']}/compare/{base}...{target})")
@@ -195,7 +233,8 @@ def qualify(driver):
 def activate(driver):
     data = state()
     old = data["current"]
-    action = env.get("COMMAND")
+    action = env.get("COMMAND") or "deliver"
+    authorize(action)
     restore = action == "restore"
     require(not data.get("switching"), "Unresolved switch")
     if restore:
@@ -208,10 +247,14 @@ def activate(driver):
                 (not data["held"] and data["run"] == env["GITHUB_RUN_ID"]), "Hold changed")
         require(driver.matches_stage(item), "Staged version changed")
         require(driver.live(old) and probe(lambda: driver.healthy(old)) == "healthy", "Unhealthy baseline")
-    require(mode() == "auto" and driver.live(old) and state() == data, "Production changed or held")
-    safe = not item.get("schema") and not restore
+    require(mode() == "auto", "Production held")
+    require(driver.live(old) and state() == data, "Production changed or held")
+    safe = not item.get("schema") and not restore and not item.get("incompatible")
+    if not restore:
+        driver.prepare(item)
     data.update(switching=True, paused=True)
     save(data)
+    note(f"Activating {item['sha']} from {old['sha']}")
     driver.switch(item, old, restore)
     require(driver.live(item), "Activation uncertain. Delivery paused")
     result = probe(lambda: driver.healthy(item))
@@ -225,12 +268,8 @@ def activate(driver):
     require(result == "healthy", "Recovery unsafe or uncertain. Delivery paused")
     save({"current": item, "previous": old, "safe": safe, "paused": restore,
           "failed": old["sha"] if restore else ""})
-    note(f"Verified {item['sha']} replacing {old['sha']}. " +
+    note(f"Verified {item['sha']} ({item['version']}) replacing {old['sha']} ({old['version']}). " +
          ("Delivery paused." if restore else "Restore with the restore action against this SHA."))
-
-
-if __name__ == "__main__":
-    plan()
 
 
 def access(prefix):
@@ -240,11 +279,19 @@ def access(prefix):
     return headers
 
 
+def auth_challenge(status, raw):
+    if status != 401:
+        return False
+    problem = json.loads(raw)
+    return (problem.get("status") == 401 and problem.get("instance") == "/api/v1/users/me" and
+            problem.get("type") == "https://explicavet.com.br/errors/authentication-required")
+
+
 def staging_contract(url, origin, full):
     """Use only the caller's fixed staging URL. Never follow redirects or print data."""
     headers = {**access("STAGING"), "Origin": origin}
-    status, _ = request(url + "/api/v1/users/me", headers)
-    require(status == 401, "Expected authentication challenge in staging")
+    status, raw = request(url + "/api/v1/users/me", headers)
+    require(auth_challenge(status, raw), "Expected authentication challenge in staging")
     if not full:
         return
     require(env.get("ENABLE_SYNTHETIC") == "true", "Synthetic check requires an authorized budget")
@@ -262,3 +309,7 @@ def staging_contract(url, origin, full):
     result = json.loads(raw)
     require(result.get("draft") and result.get("disclaimer") and result.get("requires_review") is True,
             "Incomplete synthetic draft")
+
+
+if __name__ == "__main__":
+    plan()
