@@ -86,6 +86,12 @@ class Delivery(unittest.TestCase):
             d.activate(self.driver)
         self.driver.switch.assert_not_called()
 
+    def test_requests_identify_delivery(self):
+        with patch.object(d.urllib.request, "build_opener") as opener:
+            d.request("https://example.test/", {})
+            req = opener.return_value.open.call_args.args[0]
+            self.assertTrue(req.get_header("User-agent").startswith("Daybreaker-Delivery/"))
+
     def test_proxy_challenge_cannot_qualify(self):
         self.assertFalse(d.auth_challenge(401, b'{"status":401}'))
 

@@ -22,7 +22,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def request(url, headers, body=None, method=None, timeout=20):
     data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(url, data, {"Content-Type": "application/json", **headers}, method=method)
+    # Identify automated checks to the edge, including requests without credentials.
+    headers = {"User-Agent": "Daybreaker-Delivery/1.0 (+https://github.com/daybreaker-labs/workflows)",
+               "Content-Type": "application/json", **headers}
+    req = urllib.request.Request(url, data, headers, method=method)
     try:
         with urllib.request.build_opener(NoRedirect).open(req, timeout=timeout) as response:
             return response.status, response.read()
