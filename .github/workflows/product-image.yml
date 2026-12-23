@@ -9,6 +9,10 @@ on:
         description: OCIR repository name, matching the calling GitHub repository
         required: true
         type: string
+      delivery-sha:
+        description: Reviewed main revision selected by the ExplicaVet delivery queue
+        type: string
+        default: ''
       publish:
         description: Publish a stable vX.Y.Z tag or a develop/main qualification SHA
         type: boolean
@@ -68,6 +72,7 @@ jobs:
     steps:
       - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
+          ref: ${{ inputs.delivery-sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
           # Caller Docker builds can read Git metadata inside the container.
@@ -75,6 +80,7 @@ jobs:
       - name: Validate source and release ancestry
         id: source
         env:
+          DELIVERY_SHA: ${{ inputs.delivery-sha }}
           PUBLISH: ${{ inputs.publish }}
           PROMOTE: ${{ inputs.promote }}
           PROMOTION_OVERLAY: ${{ inputs.promotion-overlay }}
@@ -95,7 +101,15 @@ jobs:
             test "$MIGRATION_JOB" = false
             test "$UPDATE_VERSION_LABEL" = true
           fi
-          if [[ "$GITHUB_REF" =~ ^refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+          if [ -n "${DELIVERY_SHA:-}" ]; then
+            test "$IMAGE_NAME" = explicavet-api
+            test "$GITHUB_REF" = refs/heads/main
+            case "$GITHUB_EVENT_NAME" in push|workflow_dispatch) ;; *) exit 1 ;; esac
+            test "$sha" = "$DELIVERY_SHA"
+            git merge-base --is-ancestor "$sha" refs/remotes/origin/main
+            test "$PROMOTE" = false
+            test -z "$PROMOTION_OVERLAY"
+          elif [[ "$GITHUB_REF" =~ ^refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
             tag="${BASH_REMATCH[1]}"
             git merge-base --is-ancestor "$sha" refs/remotes/origin/main
             stable=true
@@ -185,6 +199,7 @@ jobs:
     if: >-
       inputs.publish &&
       (github.event_name == 'workflow_dispatch' ||
+       (inputs.delivery-sha != '' && github.event_name == 'push' && github.ref == 'refs/heads/main') ||
        (github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') ||
         (inputs.promotion-overlay == 'daybreaker-02' && github.ref == 'refs/heads/develop'))))
     runs-on: ${{ vars.CI_DOCKER_RUNNER || 'ubuntu-24.04-arm' }}

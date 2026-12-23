@@ -220,3 +220,12 @@ Renovate's central runner discovers this repository from its root config. Mainta
 ## Rollback
 
 A caller can restore its previous reviewed workflow SHA through a pull request. Close an unmerged promotion PR to cancel deployment; after deployment, revert the promotion commit, restoring the last verified digest (and version label, when enabled), after checking schema compatibility. Preserve database storage, backups and published tags. Credential custody and workload rollout remain in their owning private repositories.
+
+### Opt-in delivery
+
+The ExplicaVet caller may supply a full `delivery-sha` on a trusted main push
+or dispatch. The publisher checks ancestry and returns the immutable index
+digest without creating a promotion. Other callers keep their previous gates.
+Pin this repository by commit when using `scripts/delivery.py`. The caller
+serializes the complete run, provides a scoped variables token and implements
+the staging, activation and recovery operations for its own deployment target.

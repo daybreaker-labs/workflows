@@ -75,6 +75,8 @@ class SourceTests(unittest.TestCase):
                     ],
                     root,
                 )
+            if env.get("DELIVERY_SHA") == "HEAD":
+                env["DELIVERY_SHA"] = run(["git", "rev-parse", "HEAD"], root)
             output = root / "output"
             run(
                 [
@@ -100,6 +102,16 @@ class SourceTests(unittest.TestCase):
                 },
             )
             return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    def test_main_delivery_is_explicit_and_never_promotes(self):
+        opts = dict(ref="refs/heads/main", event="push", DELIVERY_SHA="HEAD")
+        result = self.verify(**opts)
+        self.assertEqual(result["tag"], "sha-" + result["sha"])
+        for override in [dict(DELIVERY_SHA=""), dict(DELIVERY_SHA="0"*40), dict(promote="true"),
+                         dict(ref="refs/heads/develop"), dict(event="pull_request"), dict(unmerged=True),
+                         dict(IMAGE_NAME="another", GITHUB_REPOSITORY="daybreaker-labs/another")]:
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.verify(**{**opts, **override})
 
     def test_develop_qualification_uses_full_sha(self):
         result = self.verify()
