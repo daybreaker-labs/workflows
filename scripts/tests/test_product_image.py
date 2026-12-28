@@ -112,6 +112,9 @@ class SourceTests(unittest.TestCase):
                          dict(IMAGE_NAME="another", GITHUB_REPOSITORY="daybreaker-labs/another")]:
             with self.assertRaises(subprocess.CalledProcessError):
                 self.verify(**{**opts, **override})
+        radar = dict(IMAGE_NAME="opensourceradar-api", GITHUB_REPOSITORY="daybreaker-labs/opensourceradar-api")
+        result = self.verify(**opts, **radar)
+        self.assertEqual(result["tag"], "sha-" + result["sha"])
 
     def test_develop_qualification_uses_full_sha(self):
         result = self.verify()
@@ -282,6 +285,75 @@ class PublicationTests(unittest.TestCase):
                 GITHUB_STEP_SUMMARY=str(root / "summary"),
             )
             self.assertEqual((root / "output").read_text(), "digest=" + digest + "\n")
+
+    def retry(self, existing, delivery=True, invalid=False, **fake):
+        """Run publication against a registry that already holds some tags."""
+        docker = r"""
+        docker() {
+          echo "$*" >> calls
+          if [[ "$*" == "buildx imagetools inspect "* ]]; then
+            local ref="$4" tag="${4##*:}"
+            if [[ "$ref" != *@* && " $(cat tags) " != *" $tag "* ]]; then echo 'not found' >&2; return 1; fi
+            if [[ " $* " == *" --raw "* ]]; then
+              printf '{"manifests":[{"digest":"%s","platform":{"os":"linux","architecture":"arm64"}}]}\n' "$INDEXED"
+            elif [[ "$tag" == *-arm64 ]]; then printf '{"digest":"%s"}\n' "$ARM_DIGEST"
+            else printf '{"digest":"%s"}\n' "$DIGEST"; fi
+          elif [[ "$*" == 'image inspect '* ]]; then
+            case "$*" in *Architecture*) echo arm64 ;; *revision*) echo "$REVISION" ;; *source*) echo "$SOURCE" ;; esac
+          elif [[ "$*" == 'push '* ]]; then printf ' %s' "${2##*:}" >> tags
+          elif [[ "$*" == 'buildx imagetools create '* ]]; then printf ' %s' "${5##*:}" >> tags
+          fi
+        }
+        """
+        sha, arm = "a" * 40, "sha256:" + "a" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "tags").write_text(" ".join(tag.format(sha=sha) for tag in existing))
+            command = ["bash", "-eo", "pipefail", "-c",
+                       textwrap.dedent(docker) + program("Publish unused tags and verify the index")]
+            env = {"IMAGE": "fra.ocir.io/frsgxpf5mpny/opensourceradar-api", "SOURCE_SHA": sha, "TAG": "sha-" + sha,
+                   "GITHUB_REPOSITORY": "daybreaker-labs/opensourceradar-api", "DEDICATED_PUBLISHER": "true" if delivery else "false",
+                   "DIGEST": "sha256:" + "b" * 64, "ARM_DIGEST": arm, "INDEXED": arm, "REVISION": sha,
+                   "SOURCE": "https://github.com/daybreaker-labs/opensourceradar-api", "RUNNER_TEMP": directory,
+                   "GITHUB_OUTPUT": str(root / "output"), "GITHUB_STEP_SUMMARY": str(root / "summary"), **fake}
+            if invalid:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    run(command, root, **env)
+                self.assertFalse((root / "output").exists())
+            else:
+                run(command, root, **env)
+                self.assertEqual((root / "output").read_text(), "digest=sha256:" + "b" * 64 + "\n")
+            return [line for line in (root / "calls").read_text().splitlines()
+                    if line.startswith(("push ", "buildx imagetools create "))]
+
+    def test_delivery_retry_reuses_the_verified_image(self):
+        self.assertEqual(len(self.retry([])), 2)
+        self.assertEqual(self.retry(["sha-{sha}", "sha-{sha}-arm64"]), [])
+        interrupted = self.retry(["sha-{sha}-arm64"])
+        self.assertEqual(len(interrupted), 1)
+        self.assertTrue(interrupted[0].startswith("buildx imagetools create "))
+
+    def test_retry_never_replaces_or_trusts_an_unverified_image(self):
+        both = ["sha-{sha}", "sha-{sha}-arm64"]
+        for case in (dict(existing=both, delivery=False), dict(existing=["sha-{sha}"]),
+                     dict(existing=both, REVISION="c" * 40), dict(existing=both, SOURCE="https://github.com/other/repo"),
+                     dict(existing=both, INDEXED="sha256:" + "c" * 64)):
+            with self.subTest(case=case):
+                self.assertEqual(self.retry(**case, invalid=True), [])
+
+    def test_opensourceradar_delivery_logs_in_only_with_its_own_publisher(self):
+        self.assertIn("    environment: ${{ inputs.delivery-sha != '' && inputs.image-name == 'opensourceradar-api' && 'delivery' || '' }}", WORKFLOW.read_text())
+        own = "tenant/default/daybreaker-opensourceradar-image-publisher"
+        shared = "tenant/default/daybreaker-image-publisher"
+        self.assertIn("      DEDICATED_PUBLISHER: ${{ inputs.delivery-sha != '' && inputs.image-name == 'opensourceradar-api' }}", WORKFLOW.read_text())
+        for user, dedicated, allowed in ((own, "true", True), (shared, "true", False), (shared, "false", True)):
+            with self.subTest(user=user, dedicated=dedicated), tempfile.TemporaryDirectory() as directory:
+                command = ["bash", "-eo", "pipefail", "-c", "docker() { cat > /dev/null; touch login; }\n" + program("Log in to OCIR")]
+                try:
+                    run(command, directory, OCIR_USERNAME=user, OCIR_AUTH_TOKEN="fixture", DEDICATED_PUBLISHER=dedicated)
+                except subprocess.CalledProcessError:
+                    pass
+                self.assertEqual((Path(directory) / "login").exists(), allowed)
 
 
 PIN = "          image: fra.ocir.io/frsgxpf5mpny/explicavet-api@sha256:" + "a" * 64

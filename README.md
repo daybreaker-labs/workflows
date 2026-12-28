@@ -101,9 +101,27 @@ errors. It publishes a `sha-<commit>-arm64` manifest, then a single-arm64 index
 at `sha-<commit>` and, for stable releases, `vX.Y.Z`. Both index tags must resolve
 to the same digest. Deployments consume that digest. See the private Stack [OCIR runbook](https://github.com/daybreaker-labs/daybreaker-stack/blob/main/docs/OCIR.md) for identity/bootstrap operations.
 
-Each source SHA can publish once. Inspect partial publication before retrying;
-use a new reviewed source commit and release tag if any tag already exists.
-Do not delete or overwrite tags to make a retry pass.
+Each source SHA can publish once. Except in an `opensourceradar-api` delivery,
+inspect partial publication before retrying; use a new reviewed source commit and
+release tag if any tag already exists. Do not delete or overwrite tags to make a
+retry pass.
+
+## Delivery from main
+
+`delivery-sha` publishes the revision that the caller's delivery queue selected.
+It accepts only `explicavet-api` and `opensourceradar-api`, on `main`, for a
+commit that already belongs to `origin/main`, and never promotes.
+
+For `opensourceradar-api`, the publication job runs in the caller's `delivery`
+environment. That environment supplies `OCIR_USERNAME` and `OCIR_AUTH_TOKEN` for
+its dedicated publisher, and the job refuses any other user. The caller must still
+pass `OCIR_AUTH_TOKEN` by name.
+
+A retried `opensourceradar-api` delivery reuses the image that an earlier attempt
+pushed. It first checks the architecture, source repository and revision labels,
+and that the index holds only that image. Any mismatch stops the run, and no tag
+is overwritten. Labels do not prove who pushed an image, so remove the shared
+publisher's access to this repository before turning delivery on.
 
 ## Example
 

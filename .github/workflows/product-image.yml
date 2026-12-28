@@ -10,7 +10,7 @@ on:
         required: true
         type: string
       delivery-sha:
-        description: Reviewed main revision selected by the ExplicaVet delivery queue
+        description: Reviewed main revision selected by the caller's delivery queue
         type: string
         default: ''
       publish:
@@ -102,7 +102,7 @@ jobs:
             test "$UPDATE_VERSION_LABEL" = true
           fi
           if [ -n "${DELIVERY_SHA:-}" ]; then
-            test "$IMAGE_NAME" = explicavet-api
+            case "$IMAGE_NAME" in explicavet-api|opensourceradar-api) ;; *) exit 1 ;; esac
             test "$GITHUB_REF" = refs/heads/main
             case "$GITHUB_EVENT_NAME" in push|workflow_dispatch) ;; *) exit 1 ;; esac
             test "$sha" = "$DELIVERY_SHA"
@@ -202,6 +202,9 @@ jobs:
        (inputs.delivery-sha != '' && github.event_name == 'push' && github.ref == 'refs/heads/main') ||
        (github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') ||
         (inputs.promotion-overlay == 'daybreaker-02' && github.ref == 'refs/heads/develop'))))
+    # The caller cannot set an environment on this job. OpenSourceRadar keeps its
+    # dedicated publisher there, over the shared one at repository level.
+    environment: ${{ inputs.delivery-sha != '' && inputs.image-name == 'opensourceradar-api' && 'delivery' || '' }}
     runs-on: ${{ vars.CI_DOCKER_RUNNER || 'ubuntu-24.04-arm' }}
     timeout-minutes: 15
     outputs:
@@ -211,6 +214,7 @@ jobs:
       TAG: ${{ needs.build.outputs.tag }}
       ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
       IMAGE_ID: ${{ needs.build.outputs.image_id }}
+      DEDICATED_PUBLISHER: ${{ inputs.delivery-sha != '' && inputs.image-name == 'opensourceradar-api' }}
     steps:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -245,25 +249,49 @@ jobs:
         run: |
           test -n "$OCIR_USERNAME"
           test -n "$OCIR_AUTH_TOKEN"
+          if [ "$DEDICATED_PUBLISHER" = true ]; then
+            [[ "$OCIR_USERNAME" == */daybreaker-opensourceradar-image-publisher ]]
+          fi
           printf '%s' "$OCIR_AUTH_TOKEN" | docker login fra.ocir.io --username "$OCIR_USERNAME" --password-stdin
       - name: Publish unused tags and verify the index
         id: publish
         run: |
           command -v jq > /dev/null
+          existing=()
           for tag in "$TAG" "sha-$SOURCE_SHA" "sha-$SOURCE_SHA-arm64"; do
             if out=$(docker buildx imagetools inspect "$IMAGE:$tag" 2>&1); then
-              echo "$IMAGE:$tag exists; releases are never overwritten" >&2
-              exit 1
+              if [ "${DEDICATED_PUBLISHER:-}" != true ]; then
+                echo "$IMAGE:$tag exists; releases are never overwritten" >&2
+                exit 1
+              fi
+              existing+=("$tag")
             elif ! grep -Eqi 'not found|manifest unknown|name[ _]unknown' <<< "$out"; then
               echo "$out" >&2
               exit 1
             fi
           done
-          docker tag product:qualification "$IMAGE:sha-$SOURCE_SHA-arm64"
-          docker push "$IMAGE:sha-$SOURCE_SHA-arm64"
+          has() { [[ " ${existing[*]-} " == *" $1 "* ]]; }
+          if has "sha-$SOURCE_SHA-arm64"; then
+            # Labels prove consistency, not origin: reuse is safe only while the
+            # dedicated publisher is the one identity that can push here.
+            published=$(docker buildx imagetools inspect "$IMAGE:sha-$SOURCE_SHA-arm64" --format '{{json .Manifest}}' | jq -er '.digest')
+            [[ "$published" =~ ^sha256:[0-9a-f]{64}$ ]]
+            docker pull --quiet "$IMAGE@$published"
+            test "$(docker image inspect "$IMAGE@$published" --format '{{.Architecture}}')" = arm64
+            test "$(docker image inspect "$IMAGE@$published" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$SOURCE_SHA"
+            test "$(docker image inspect "$IMAGE@$published" --format '{{index .Config.Labels "org.opencontainers.image.source"}}')" = "https://github.com/$GITHUB_REPOSITORY"
+          elif has "sha-$SOURCE_SHA"; then
+            echo "$IMAGE:sha-$SOURCE_SHA exists without its arm64 image" >&2
+            exit 1
+          else
+            docker tag product:qualification "$IMAGE:sha-$SOURCE_SHA-arm64"
+            docker push "$IMAGE:sha-$SOURCE_SHA-arm64"
+          fi
           arm_digest=$(docker buildx imagetools inspect "$IMAGE:sha-$SOURCE_SHA-arm64" --format '{{json .Manifest}}' | jq -er '.digest')
           [[ "$arm_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          docker buildx imagetools create -t "$IMAGE:sha-$SOURCE_SHA" "$IMAGE@$arm_digest"
+          if ! has "sha-$SOURCE_SHA"; then
+            docker buildx imagetools create -t "$IMAGE:sha-$SOURCE_SHA" "$IMAGE@$arm_digest"
+          fi
           if [ "$TAG" != "sha-$SOURCE_SHA" ]; then
             docker buildx imagetools create -t "$IMAGE:$TAG" "$IMAGE:sha-$SOURCE_SHA"
           fi
