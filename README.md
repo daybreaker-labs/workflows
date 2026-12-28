@@ -247,3 +247,9 @@ digest without creating a promotion. Other callers keep their previous gates.
 Pin this repository by commit when using `scripts/delivery.py`. The caller
 serializes the complete run, provides a scoped variables token and implements
 the staging, activation and recovery operations for its own deployment target.
+
+`scripts/opensourceradar.py` holds the staging checks that the OpenSourceRadar API
+and web deliveries share. `contract` runs on every delivery. `journeys` runs the
+login, discovery, search and classification checks that the changed files affect,
+and all of them for a path it does not recognize. The checks are anonymous reads
+without provider cost. They do not complete a GitHub sign-in or call the classifier.
