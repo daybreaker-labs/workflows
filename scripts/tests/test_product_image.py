@@ -296,7 +296,11 @@ class PublicationTests(unittest.TestCase):
             if [[ "$ref" != *@* && " $(cat tags) " != *" $tag "* ]]; then echo 'not found' >&2; return 1; fi
             if [[ " $* " == *" --raw "* ]]; then
               printf '{"manifests":[{"digest":"%s","platform":{"os":"linux","architecture":"arm64"}}]}\n' "$INDEXED"
-            elif [[ "$tag" == *-arm64 ]]; then printf '{"digest":"%s"}\n' "$ARM_DIGEST"
+            elif [[ "$tag" == *-arm64 && "$*" == *--format* && -n "${MOVED:-}" && -f read ]]; then
+              printf '{"digest":"%s"}\n' "$MOVED"
+            elif [[ "$tag" == *-arm64 ]]; then
+              if [[ "$*" == *--format* ]]; then touch read; fi
+              printf '{"digest":"%s"}\n' "$ARM_DIGEST"
             else printf '{"digest":"%s"}\n' "$DIGEST"; fi
           elif [[ "$*" == 'image inspect '* ]]; then
             case "$*" in *Architecture*) echo arm64 ;; *revision*) echo "$REVISION" ;; *source*) echo "$SOURCE" ;; esac
@@ -332,6 +336,11 @@ class PublicationTests(unittest.TestCase):
         interrupted = self.retry(["sha-{sha}-arm64"])
         self.assertEqual(len(interrupted), 1)
         self.assertTrue(interrupted[0].startswith("buildx imagetools create "))
+
+    def test_retry_indexes_the_image_it_checked_even_if_the_tag_moves(self):
+        created = self.retry(["sha-{sha}-arm64"], MOVED="sha256:" + "c" * 64)
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].endswith("@sha256:" + "a" * 64))
 
     def test_retry_never_replaces_or_trusts_an_unverified_image(self):
         both = ["sha-{sha}", "sha-{sha}-arm64"]
