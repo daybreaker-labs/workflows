@@ -273,22 +273,23 @@ jobs:
           has() { [[ " ${existing[*]-} " == *" $1 "* ]]; }
           if has "sha-$SOURCE_SHA-arm64"; then
             # Labels prove consistency, not origin: reuse is safe only while the
-            # dedicated publisher is the one identity that can push here.
-            published=$(docker buildx imagetools inspect "$IMAGE:sha-$SOURCE_SHA-arm64" --format '{{json .Manifest}}' | jq -er '.digest')
-            [[ "$published" =~ ^sha256:[0-9a-f]{64}$ ]]
-            docker pull --quiet "$IMAGE@$published"
-            test "$(docker image inspect "$IMAGE@$published" --format '{{.Architecture}}')" = arm64
-            test "$(docker image inspect "$IMAGE@$published" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$SOURCE_SHA"
-            test "$(docker image inspect "$IMAGE@$published" --format '{{index .Config.Labels "org.opencontainers.image.source"}}')" = "https://github.com/$GITHUB_REPOSITORY"
+            # dedicated publisher is the one identity that can push here. Read the
+            # tag once, so that the index holds the image checked below.
+            arm_digest=$(docker buildx imagetools inspect "$IMAGE:sha-$SOURCE_SHA-arm64" --format '{{json .Manifest}}' | jq -er '.digest')
+            [[ "$arm_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            docker pull --quiet "$IMAGE@$arm_digest"
+            test "$(docker image inspect "$IMAGE@$arm_digest" --format '{{.Architecture}}')" = arm64
+            test "$(docker image inspect "$IMAGE@$arm_digest" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$SOURCE_SHA"
+            test "$(docker image inspect "$IMAGE@$arm_digest" --format '{{index .Config.Labels "org.opencontainers.image.source"}}')" = "https://github.com/$GITHUB_REPOSITORY"
           elif has "sha-$SOURCE_SHA"; then
             echo "$IMAGE:sha-$SOURCE_SHA exists without its arm64 image" >&2
             exit 1
           else
             docker tag product:qualification "$IMAGE:sha-$SOURCE_SHA-arm64"
             docker push "$IMAGE:sha-$SOURCE_SHA-arm64"
+            arm_digest=$(docker buildx imagetools inspect "$IMAGE:sha-$SOURCE_SHA-arm64" --format '{{json .Manifest}}' | jq -er '.digest')
+            [[ "$arm_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           fi
-          arm_digest=$(docker buildx imagetools inspect "$IMAGE:sha-$SOURCE_SHA-arm64" --format '{{json .Manifest}}' | jq -er '.digest')
-          [[ "$arm_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           if ! has "sha-$SOURCE_SHA"; then
             docker buildx imagetools create -t "$IMAGE:sha-$SOURCE_SHA" "$IMAGE@$arm_digest"
           fi
