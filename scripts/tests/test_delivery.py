@@ -53,6 +53,63 @@ class Delivery(unittest.TestCase):
         self.assertEqual(self.driver.switch.call_count, 1)
         self.assertTrue(self.saved[-1]["paused"])
 
+    def test_no_rollback_marker_blocks_restore(self):
+        self.new["incompatible"] = True
+        self.driver.healthy.side_effect = [True] + [False] * 4
+        with self.assertRaisesRegex(RuntimeError, "unsafe"):
+            d.activate(self.driver)
+        self.driver.switch.assert_called_once()
+        self.assertTrue(self.saved[-1]["paused"] and self.saved[-1]["switching"])
+
+    def test_failed_restore_stays_paused_without_a_loop(self):
+        self.driver.healthy.side_effect = [True] + [False] * 8
+        with self.assertRaisesRegex(RuntimeError, "Recovery unverified"):
+            d.activate(self.driver)
+        self.assertEqual(self.driver.switch.call_count, 2)
+        self.assertTrue(self.saved[-1]["paused"] and self.saved[-1]["switching"])
+
+    def test_unknown_live_version_is_not_restored(self):
+        self.driver.live.side_effect = [True, True, False]
+        with self.assertRaisesRegex(RuntimeError, "Activation uncertain"):
+            d.activate(self.driver)
+        self.driver.switch.assert_called_once()
+        self.assertTrue(self.saved[-1]["paused"] and self.saved[-1]["switching"])
+
+    def test_monitoring_outage_before_activation_keeps_production(self):
+        self.driver.healthy.side_effect = TimeoutError()
+        with self.assertRaisesRegex(RuntimeError, "Unhealthy baseline"):
+            d.activate(self.driver)
+        self.driver.switch.assert_not_called()
+
+    def plan(self, **command):
+        with patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main", "GITHUB_SHA": "c", **command}), \
+             patch.object(d, "revision", side_effect=lambda sha: sha), \
+             patch.object(d, "git", return_value="c"), patch.object(d, "output") as output:
+            try:
+                d.plan()
+            finally:
+                output.assert_not_called()
+
+    def test_queued_merge_cannot_bypass_a_pause_or_interrupted_switch(self):
+        self.data = {"current": self.old, "paused": True, "failed": "b"}
+        self.plan(COMMAND="deliver")
+        self.data["switching"] = True
+        for command in ("deliver", "release", "restore", "resume"):
+            with self.assertRaisesRegex(RuntimeError, "Interrupted activation"):
+                self.plan(COMMAND=command, EXPECTED="a")
+        self.assertEqual(self.saved, [])
+
+    def test_commands_reject_stale_revisions_and_other_accounts(self):
+        self.data.update(held=True, previous=self.new, safe=True)
+        with self.assertRaisesRegex(RuntimeError, "Hold or revision changed"):
+            self.plan(COMMAND="release", EXPECTED="stale")
+        with self.assertRaisesRegex(RuntimeError, "Stale or incompatible"):
+            self.plan(COMMAND="restore", EXPECTED="stale")
+        for command in ("release", "restore", "resume"):
+            with self.assertRaisesRegex(RuntimeError, "Only the owner"):
+                self.plan(COMMAND=command, EXPECTED="b", GITHUB_ACTOR="someone")
+        self.assertEqual(self.saved, [])
+
     def test_hold_and_stale(self):
         self.data["held"] = True
         with self.assertRaisesRegex(RuntimeError, "Hold changed"):
